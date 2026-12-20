@@ -1,704 +1,3 @@
---[network counter boot — runs first, independent of hub errors]
-task.spawn(function()
-	task.wait(0.5)
-	if getgenv().__AB_Counter_Booted then return end
-	getgenv().__AB_Counter_Booted = true
-
--- AntiBrain Counter — standalone runnable (ue / kicia / solix)
--- No Modules / Desync / Watch required. HRP CFrame deps filled.
-
-local RunService = game:GetService("RunService")
-local Players = game:GetService("Players")
-local LocalPlayer = Players.LocalPlayer
-
-----------------------------------------------------------------------
--- Blink
-----------------------------------------------------------------------
-local Blink = {}
-
-Blink.DEFAULTS = {
-	flySpeed = 15000,
-	zigAmplitude = 400,
-	zigFrequency = 8,
-	cycle = 0.05,
-	flyTime = 0.025,
-	depth = 6,
-	boost = 100000,
-	boostEvery = 0.6,
-	spread = 30,
-}
-
-local MOST_FLYING = 0.95
-
-function Blink.new()
-	return {
-		started = nil,
-		fly = { x = 0, y = 0, z = 0 },
-		boostAt = 0,
-		cycle = nil,
-		stop = nil,
-		spot = nil,
-		from = nil,
-	}
-end
-
-function Blink.reset(blink)
-	blink.started, blink.cycle, blink.stop, blink.spot, blink.from = nil, nil, nil, nil, nil
-end
-
-local function pick(blink, spots, engine, random)
-	local index = math.clamp(math.floor(random() * #spots) + 1, 1, #spots)
-	if index == blink.spot and #spots > 1 then
-		index = index % #spots + 1
-	end
-	blink.spot = index
-	local spot = spots[index]
-	local angle = random() * math.pi * 2
-	local distance = math.sqrt(random()) * engine.spread
-	return {
-		x = spot.x + math.cos(angle) * distance,
-		y = spot.floor - engine.depth,
-		z = spot.z + math.sin(angle) * distance,
-		flying = false,
-	}
-end
-
-function Blink.pose(blink, now, delta, from, spots, random, engine)
-	if not blink.started then
-		blink.started = now
-		blink.from = { x = from.x, y = from.y, z = from.z }
-		blink.fly = { x = from.x, y = from.y, z = from.z }
-		blink.boostAt = now + engine.boostEvery
-	end
-
-	local started = blink.started or now
-	local home = blink.from or from
-	local fly = blink.fly
-
-	fly.y = fly.y + engine.flySpeed * delta
-	if now >= blink.boostAt then
-		fly.y = fly.y + engine.boost
-		blink.boostAt = now + engine.boostEvery
-	end
-
-	local length = math.max(engine.cycle, 0.005)
-	local elapsed = now - started
-	local cycle = math.floor(elapsed / length)
-	local phase = elapsed / length - cycle
-	local share = math.min(engine.flyTime / length, MOST_FLYING)
-
-	if phase < share or (spots and #spots == 0) then
-		return {
-			x = fly.x + math.cos(now * engine.zigFrequency) * engine.zigAmplitude,
-			y = fly.y,
-			z = fly.z,
-			flying = true,
-		}
-	end
-
-	if not spots then
-		return {
-			x = home.x,
-			y = home.y - engine.depth,
-			z = home.z,
-			flying = false,
-		}
-	end
-
-	local stop = blink.stop
-	if not stop or blink.cycle ~= cycle then
-		stop = pick(blink, spots, engine, random)
-		blink.stop, blink.cycle = stop, cycle
-	end
-	return stop
-end
-
-----------------------------------------------------------------------
--- Constants
-----------------------------------------------------------------------
-local LIFT = 6000
-local CEILING = 40000
-local HOP_EVERY = 4
-local HOP_MIN, HOP_MAX = 1000, 2000
-
-local NAMES = {
-	ue = "ue counter",
-	solix = "solix counter",
-	kicia = "kicia counter",
-}
-
-----------------------------------------------------------------------
--- Settings (edit here or via getgenv().AB_Counter)
-----------------------------------------------------------------------
-local settings = {
-	active = false,
-	mode = "kicia", -- "ue" | "kicia" | "solix"
-	enemiesOnly = true,
-	aliveOnly = true,
-	swapToMelee = false, -- no module equip path
-	swapEvery = 0.3,
-	voidSpeed = 3000,
-	engine = Blink.DEFAULTS,
-	bots = { on = true, stay = 0.35, gap = 0.5, lead = 6 },
-	legits = {
-		on = true,
-		stay = 0.35,
-		gap = 0.5,
-		lead = 6,
-		delay = 0.5,
-		max = 4,
-		priority = "lowest health",
-	},
-}
-
-----------------------------------------------------------------------
--- Counter core
-----------------------------------------------------------------------
-local Counter = {}
-Counter.ENGINE = Blink.DEFAULTS
-
-function Counter.new()
-	return {
-		life = false,
-		born = 0,
-		hopAt = 0,
-		equipAt = 0,
-		mode = nil,
-		last = nil,
-		blink = Blink.new(),
-		drop = nil,
-		nextDrop = 0,
-		anchor = nil,
-	}
-end
-
-local function over(counter, forget)
-	if forget then
-		counter.anchor = nil
-	end
-	counter.life = false
-	counter.last = nil
-	counter.drop = nil
-	counter.nextDrop = 0
-	Blink.reset(counter.blink)
-end
-
-local function allowed(opponent, s)
-	return (not s.enemiesOnly or not opponent.ally)
-		and (not s.aliveOnly or opponent.health > 0)
-end
-
-local function first(list, priority, random)
-	if #list == 0 then
-		return nil
-	elseif priority == "random" then
-		return list[math.clamp(math.floor(random() * #list) + 1, 1, #list)]
-	end
-	local best = list[1]
-	for index = 2, #list do
-		local other = list[index]
-		local better
-		if priority == "a to z" then
-			better = other.name < best.name
-		elseif priority == "z to a" then
-			better = other.name > best.name
-		else
-			better = other.health < best.health
-		end
-		if better then
-			best = other
-		end
-	end
-	return best
-end
-
-local function choose(counter, opponents, s, now, random)
-	local bots, legits = {}, {}
-	for _, opponent in ipairs(opponents) do
-		if opponent.health > 0 and opponent.inside and allowed(opponent, s) then
-			if opponent.rager then
-				bots[#bots + 1] = opponent
-			else
-				legits[#legits + 1] = opponent
-			end
-		end
-	end
-	local priority = s.legits.priority
-	if s.bots.on and #bots > 0 then
-		return first(bots, priority, random), s.bots
-	end
-	local legit = s.legits
-	if legit.on and #legits > 0 and #legits <= legit.max and now - counter.born >= legit.delay then
-		return first(legits, priority, random), legit
-	end
-	return nil, nil
-end
-
-local function short(height)
-	local size = math.abs(height)
-	if size >= 1e6 then
-		return string.format("%sM", tostring(math.floor(height / 1e5) / 10))
-	elseif size >= 1e4 then
-		return string.format("%sK", tostring(math.floor(height / 1e2) / 10))
-	end
-	return tostring(math.floor(height))
-end
-
-----------------------------------------------------------------------
--- Rivals deps (no AntiBrain modules)
-----------------------------------------------------------------------
-local function getRoot()
-	local ch = LocalPlayer.Character
-	if not ch then
-		return nil
-	end
-	return ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart
-end
-
-local function groundY(x, z, fb)
-	local rp = RaycastParams.new()
-	rp.FilterType = Enum.RaycastFilterType.Exclude
-	if LocalPlayer.Character then
-		rp.FilterDescendantsInstances = { LocalPlayer.Character }
-	end
-	local hit = workspace:Raycast(Vector3.new(x, 800, z), Vector3.new(0, -4000, 0), rp)
-	return hit and hit.Position.Y or fb
-end
-
-local deps = {}
-
-deps.now = os.clock
-deps.random = function()
-	return math.random()
-end
-deps.heartbeat = RunService.Heartbeat
-
-deps.fighter = function()
-	local ch = LocalPlayer.Character
-	if not ch then
-		return nil
-	end
-	-- minimal fighter shape so step() does not nil-index
-	return { Items = {}, EquippedItem = nil, Character = ch }
-end
-
-deps.root = getRoot
-
-deps.position = function(root)
-	local p = root.Position
-	return { x = p.X, y = p.Y, z = p.Z }
-end
-
-deps.height = function(root)
-	return root.Position.Y
-end
-
-deps.opponents = function(root)
-	local out = {}
-	local origin = root.Position
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and plr.Character then
-			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
-			local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
-			if hum and hrp then
-				local ally = (plr.Team ~= nil and LocalPlayer.Team ~= nil and plr.Team == LocalPlayer.Team)
-				out[#out + 1] = {
-					name = plr.Name,
-					health = hum.Health,
-					inside = true,
-					ally = ally,
-					rager = false,
-					distance = (hrp.Position - origin).Magnitude,
-					part = hrp,
-				}
-			end
-		end
-	end
-	return out
-end
-
-deps.equip = function() end
-deps.swing = function() end
-deps.replicate = function() end
-
-deps.prepare = function(root)
-	local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
-	if hum then
-		pcall(function()
-			hum.PlatformStand = true
-			hum.WalkSpeed = 0
-		end)
-	end
-end
-
-deps.place = function(root, pose)
-	local angle = pose.flying and (-math.pi / 2) or (math.pi / 2)
-	root.CFrame = CFrame.new(pose.x, pose.y, pose.z) * CFrame.Angles(angle, 0, 0)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-end
-
-deps.lift = function(root, from)
-	local gy = groundY(from.x, from.z, from.y)
-	root.CFrame = CFrame.new(from.x, gy + LIFT * 0.05, from.z) -- scaled for client feel; was map-exit scale
-	root.AssemblyLinearVelocity = Vector3.zero
-end
-
-deps.hop = function(root)
-	local p = root.Position
-	local dy = HOP_MIN + math.random() * (HOP_MAX - HOP_MIN)
-	root.CFrame = CFrame.new(p.X, p.Y + dy, p.Z)
-	root.AssemblyLinearVelocity = Vector3.zero
-end
-
-deps.rise = function(root, speed)
-	local p = root.Position
-	local dt = 1 / 60
-	root.CFrame = CFrame.new(p.X, p.Y + (speed or 3000) * dt * 0.15, p.Z)
-	root.AssemblyLinearVelocity = Vector3.zero
-end
-
-deps.drop = function(root, target, lead)
-	local part = target.part
-	if not part then
-		return
-	end
-	local tp = part.Position
-	local gy = groundY(tp.X, tp.Z, tp.Y)
-	local depth = tonumber(lead) or 6
-	root.CFrame = CFrame.new(tp.X, gy - depth, tp.Z) * CFrame.Angles(math.pi / 2, 0, 0)
-	root.AssemblyLinearVelocity = Vector3.zero
-end
-
-deps.rescue = function(anchor)
-	local root = getRoot()
-	if not root or not anchor then
-		return
-	end
-	local gy = groundY(anchor.x, anchor.z, anchor.y)
-	root.CFrame = CFrame.new(anchor.x, gy + 3, anchor.z)
-	root.AssemblyLinearVelocity = Vector3.zero
-	local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
-	if hum then
-		pcall(function()
-			hum.PlatformStand = false
-		end)
-	end
-end
-
-deps.spots = function()
-	local root = getRoot()
-	if not root then
-		return {}
-	end
-	local p = root.Position
-	-- use anchor if counter has one via genv
-	local a = rawget(getgenv(), "__AB_CounterAnchor")
-	if type(a) == "table" and a.x then
-		p = Vector3.new(a.x, a.y, a.z)
-	end
-	local gy = groundY(p.X, p.Z, p.Y)
-	local pts = {
-		{ x = p.X, z = p.Z, floor = gy },
-		{ x = p.X + 30, z = p.Z, floor = gy },
-		{ x = p.X - 30, z = p.Z, floor = gy },
-		{ x = p.X, z = p.Z + 30, floor = gy },
-		{ x = p.X, z = p.Z - 30, floor = gy },
-		{ x = p.X + 20, z = p.Z + 20, floor = gy },
-		{ x = p.X - 20, z = p.Z - 20, floor = gy },
-	}
-	return pts
-end
-
-----------------------------------------------------------------------
--- step (same structure as extraction)
-----------------------------------------------------------------------
-function Counter.step(counter, d, s)
-	if not s.active then
-		if counter.life then
-			d.rescue(counter.anchor)
-		end
-		over(counter, true)
-		return "counter: off"
-	end
-
-	local fighter = d.fighter()
-	local root = fighter and d.root()
-	if not fighter or not root then
-		over(counter, true)
-		return "counter: no character..."
-	end
-
-	if counter.mode ~= s.mode then
-		if counter.life then
-			d.rescue(counter.anchor)
-		end
-		over(counter, false)
-		counter.mode = s.mode
-	end
-
-	local anchor = counter.anchor
-	if not anchor then
-		anchor = d.position(root)
-		counter.anchor = anchor
-		getgenv().__AB_CounterAnchor = anchor
-	end
-
-	local from = anchor
-	local opponents = d.opponents(root)
-	local now = d.now()
-	local delta = counter.last and (now - counter.last) or 0
-	counter.last = now
-
-	if not counter.life then
-		counter.born = now
-		d.prepare(root)
-	end
-
-	local name = NAMES[s.mode] or s.mode
-	local status
-	local target = nil
-	local fresh = false
-
-	if s.mode == "solix" or s.mode == "kicia" then
-		counter.life = true
-		local spots = (s.mode == "solix") and d.spots() or nil
-		local pose = Blink.pose(counter.blink, now, delta, from, spots, d.random, s.engine)
-		d.place(root, pose)
-		status = string.format("%s: at %s...", tostring(name), tostring(short(pose.y)))
-	else
-		-- UE
-		local drop = counter.drop
-		if drop and now >= drop.ends then
-			counter.drop, counter.nextDrop = nil, drop.ends + drop.gap
-			drop = nil
-			d.lift(root, from)
-		end
-
-		if drop then
-			for _, opponent in ipairs(opponents) do
-				if opponent.name == drop.name
-					and opponent.health > 0
-					and opponent.inside
-					and allowed(opponent, s)
-				then
-					target = opponent
-				end
-			end
-			if not target then
-				counter.drop, counter.nextDrop = nil, now
-				d.lift(root, from)
-			end
-		elseif counter.life and now >= counter.nextDrop then
-			local chosen, group = choose(counter, opponents, s, now, d.random)
-			if chosen and group then
-				target = chosen
-				fresh = true
-				counter.drop = {
-					name = chosen.name,
-					ends = now + group.stay,
-					gap = group.gap,
-					lead = group.lead,
-				}
-			end
-		end
-
-		local dropping = counter.drop
-		if target and dropping then
-			d.drop(root, target, dropping.lead)
-			if fresh then
-				d.replicate(root)
-			end
-			status = string.format("%s: dropping on %s...", tostring(name), tostring(target.name))
-		else
-			if not counter.life then
-				counter.life = true
-				counter.hopAt = now + HOP_EVERY
-				d.lift(root, from)
-			elseif d.height(root) > CEILING then
-				d.lift(root, from)
-			elseif now >= counter.hopAt then
-				counter.hopAt = now + HOP_EVERY
-				d.hop(root)
-			end
-			d.rise(root, s.voidSpeed)
-			status = string.format("%s: climbing...", tostring(name))
-		end
-	end
-
-	return status
-end
-
-----------------------------------------------------------------------
--- Boot
-----------------------------------------------------------------------
-if getgenv().__AB_Counter_Session then
-	pcall(function()
-		getgenv().__AB_Counter_Session:stop()
-	end)
-end
-
-local state = Counter.new()
-local BIND = "AntiBrain_Counter_Standalone"
-local lastStatus = "boot"
-
-pcall(function()
-	RunService:UnbindFromRenderStep(BIND)
-end)
-
-RunService:BindToRenderStep(BIND, Enum.RenderPriority.Character.Value + 2, function()
-	local ok, st = pcall(Counter.step, state, deps, settings)
-	if ok and type(st) == "string" then
-		lastStatus = st
-	elseif not ok then
-		lastStatus = "err: " .. tostring(st)
-	end
-end)
-
-local session = {}
-function session:stop()
-	settings.active = false
-	pcall(function()
-		RunService:UnbindFromRenderStep(BIND)
-	end)
-	if state.life then
-		pcall(deps.rescue, state.anchor)
-	end
-	over(state, true)
-end
-function session:setMode(m)
-	if m == "ue" or m == "kicia" or m == "solix" then
-		settings.mode = m
-	end
-end
-function session:setActive(v)
-	settings.active = v == true
-end
-
-getgenv().__AB_Counter_Session = session
-getgenv().AB_Counter = {
-	settings = settings,
-	status = function()
-		return lastStatus
-	end,
-	enable = function(on)
-		settings.active = on == true
-	end,
-	mode = function(m)
-		session:setMode(m)
-	end,
-	stop = function()
-		session:stop()
-	end,
-}
-
-print("[AntiBrain Counter] running — mode=" .. settings.mode .. " active=" .. tostring(settings.active))
-print("  AB_Counter.mode('ue'|'kicia'|'solix')  AB_Counter.enable(true/false)  AB_Counter.stop()")
-
-
-	local function makeGui()
-		local pg = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
-		pcall(function()
-			local old = pg:FindFirstChild("AB_Counter_Panel")
-			if old then old:Destroy() end
-		end)
-		local sg = Instance.new("ScreenGui")
-		sg.Name = "AB_Counter_Panel"
-		sg.ResetOnSpawn = false
-		sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		pcall(function() sg.Parent = pg end)
-		if not sg.Parent then
-			sg.Parent = LocalPlayer:WaitForChild("PlayerGui")
-		end
-
-		local f = Instance.new("Frame")
-		f.Size = UDim2.fromOffset(210, 118)
-		f.Position = UDim2.new(0, 14, 0.35, 0)
-		f.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-		f.BorderSizePixel = 0
-		f.Active = true
-		f.Parent = sg
-		Instance.new("UICorner", f).CornerRadius = UDim.new(0, 8)
-
-		local title = Instance.new("TextLabel")
-		title.BackgroundTransparency = 1
-		title.Size = UDim2.new(1, -12, 0, 20)
-		title.Position = UDim2.fromOffset(8, 6)
-		title.Font = Enum.Font.GothamBold
-		title.TextSize = 14
-		title.TextColor3 = Color3.fromRGB(230, 230, 240)
-		title.TextXAlignment = Enum.TextXAlignment.Left
-		title.Text = "HMS Counter"
-		title.Parent = f
-
-		local status = Instance.new("TextLabel")
-		status.BackgroundTransparency = 1
-		status.Size = UDim2.new(1, -12, 0, 16)
-		status.Position = UDim2.fromOffset(8, 28)
-		status.Font = Enum.Font.Gotham
-		status.TextSize = 11
-		status.TextColor3 = Color3.fromRGB(150, 150, 160)
-		status.TextXAlignment = Enum.TextXAlignment.Left
-		status.Text = "off"
-		status.Parent = f
-
-		local on = false
-		local modes = { "kicia", "solix", "ue" }
-		local mi = 1
-
-		local enableBtn = Instance.new("TextButton")
-		enableBtn.Size = UDim2.new(1, -16, 0, 26)
-		enableBtn.Position = UDim2.fromOffset(8, 50)
-		enableBtn.BackgroundColor3 = Color3.fromRGB(42, 42, 50)
-		enableBtn.TextColor3 = Color3.fromRGB(235, 235, 245)
-		enableBtn.Font = Enum.Font.GothamMedium
-		enableBtn.TextSize = 13
-		enableBtn.Text = "Enable: OFF"
-		enableBtn.Parent = f
-		Instance.new("UICorner", enableBtn).CornerRadius = UDim.new(0, 6)
-		enableBtn.MouseButton1Click:Connect(function()
-			on = not on
-			if getgenv().AB_Counter then
-				getgenv().AB_Counter.enable(on)
-			end
-			enableBtn.Text = on and "Enable: ON" or "Enable: OFF"
-			enableBtn.BackgroundColor3 = on and Color3.fromRGB(46, 130, 72) or Color3.fromRGB(42, 42, 50)
-		end)
-
-		local modeBtn = Instance.new("TextButton")
-		modeBtn.Size = UDim2.new(1, -16, 0, 26)
-		modeBtn.Position = UDim2.fromOffset(8, 82)
-		modeBtn.BackgroundColor3 = Color3.fromRGB(42, 42, 50)
-		modeBtn.TextColor3 = Color3.fromRGB(235, 235, 245)
-		modeBtn.Font = Enum.Font.GothamMedium
-		modeBtn.TextSize = 13
-		modeBtn.Text = "Mode: kicia"
-		modeBtn.Parent = f
-		Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0, 6)
-		modeBtn.MouseButton1Click:Connect(function()
-			mi = (mi % #modes) + 1
-			local m = modes[mi]
-			if getgenv().AB_Counter then
-				getgenv().AB_Counter.mode(m)
-			end
-			modeBtn.Text = "Mode: " .. m
-		end)
-
-		task.spawn(function()
-			while sg.Parent do
-				local s = getgenv().AB_Counter
-				if s and s.status then
-					status.Text = tostring(s.status() or "")
-				end
-				task.wait(0.25)
-			end
-		end)
-	end
-
-	pcall(makeGui)
-	warn("[AB Counter] panel ready — Enable on left")
-end)
-
 --[==[AT:BEGIN hub=rivals module=255fd423a1ba version=1.0.0]==]
 if not (function()
 	local okRun, clean = pcall(function()
@@ -31398,6 +30697,658 @@ return (function(...)
 								R[24] = R[3]
 								R[25] = R[4]
 								getgenv().NetworkCounterTab = NetworkCounterTab
+
+								-- AntiBrain Counter: core + bind to counter tab only (no floating panel)
+								task.spawn(function()
+									task.wait(0.3)
+									if getgenv().__AB_Counter_Booted then return end
+									getgenv().__AB_Counter_Booted = true
+									-- AntiBrain Counter — standalone runnable (ue / kicia / solix)
+									-- No Modules / Desync / Watch required. HRP CFrame deps filled.
+
+									local RunService = game:GetService("RunService")
+									local Players = game:GetService("Players")
+									local LocalPlayer = Players.LocalPlayer
+
+									----------------------------------------------------------------------
+									-- Blink
+									----------------------------------------------------------------------
+									local Blink = {}
+
+									Blink.DEFAULTS = {
+										flySpeed = 15000,
+										zigAmplitude = 400,
+										zigFrequency = 8,
+										cycle = 0.05,
+										flyTime = 0.025,
+										depth = 6,
+										boost = 100000,
+										boostEvery = 0.6,
+										spread = 30,
+									}
+
+									local MOST_FLYING = 0.95
+
+									function Blink.new()
+										return {
+											started = nil,
+											fly = { x = 0, y = 0, z = 0 },
+											boostAt = 0,
+											cycle = nil,
+											stop = nil,
+											spot = nil,
+											from = nil,
+										}
+									end
+
+									function Blink.reset(blink)
+										blink.started, blink.cycle, blink.stop, blink.spot, blink.from = nil, nil, nil, nil, nil
+									end
+
+									local function pick(blink, spots, engine, random)
+										local index = math.clamp(math.floor(random() * #spots) + 1, 1, #spots)
+										if index == blink.spot and #spots > 1 then
+											index = index % #spots + 1
+										end
+										blink.spot = index
+										local spot = spots[index]
+										local angle = random() * math.pi * 2
+										local distance = math.sqrt(random()) * engine.spread
+										return {
+											x = spot.x + math.cos(angle) * distance,
+											y = spot.floor - engine.depth,
+											z = spot.z + math.sin(angle) * distance,
+											flying = false,
+										}
+									end
+
+									function Blink.pose(blink, now, delta, from, spots, random, engine)
+										if not blink.started then
+											blink.started = now
+											blink.from = { x = from.x, y = from.y, z = from.z }
+											blink.fly = { x = from.x, y = from.y, z = from.z }
+											blink.boostAt = now + engine.boostEvery
+										end
+
+										local started = blink.started or now
+										local home = blink.from or from
+										local fly = blink.fly
+
+										fly.y = fly.y + engine.flySpeed * delta
+										if now >= blink.boostAt then
+											fly.y = fly.y + engine.boost
+											blink.boostAt = now + engine.boostEvery
+										end
+
+										local length = math.max(engine.cycle, 0.005)
+										local elapsed = now - started
+										local cycle = math.floor(elapsed / length)
+										local phase = elapsed / length - cycle
+										local share = math.min(engine.flyTime / length, MOST_FLYING)
+
+										if phase < share or (spots and #spots == 0) then
+											return {
+												x = fly.x + math.cos(now * engine.zigFrequency) * engine.zigAmplitude,
+												y = fly.y,
+												z = fly.z,
+												flying = true,
+											}
+										end
+
+										if not spots then
+											return {
+												x = home.x,
+												y = home.y - engine.depth,
+												z = home.z,
+												flying = false,
+											}
+										end
+
+										local stop = blink.stop
+										if not stop or blink.cycle ~= cycle then
+											stop = pick(blink, spots, engine, random)
+											blink.stop, blink.cycle = stop, cycle
+										end
+										return stop
+									end
+
+									----------------------------------------------------------------------
+									-- Constants
+									----------------------------------------------------------------------
+									local LIFT = 6000
+									local CEILING = 40000
+									local HOP_EVERY = 4
+									local HOP_MIN, HOP_MAX = 1000, 2000
+
+									local NAMES = {
+										ue = "ue counter",
+										solix = "solix counter",
+										kicia = "kicia counter",
+									}
+
+									----------------------------------------------------------------------
+									-- Settings (edit here or via getgenv().AB_Counter)
+									----------------------------------------------------------------------
+									local settings = {
+										active = false,
+										mode = "kicia", -- "ue" | "kicia" | "solix"
+										enemiesOnly = true,
+										aliveOnly = true,
+										swapToMelee = false, -- no module equip path
+										swapEvery = 0.3,
+										voidSpeed = 3000,
+										engine = Blink.DEFAULTS,
+										bots = { on = true, stay = 0.35, gap = 0.5, lead = 6 },
+										legits = {
+											on = true,
+											stay = 0.35,
+											gap = 0.5,
+											lead = 6,
+											delay = 0.5,
+											max = 4,
+											priority = "lowest health",
+										},
+									}
+
+									----------------------------------------------------------------------
+									-- Counter core
+									----------------------------------------------------------------------
+									local Counter = {}
+									Counter.ENGINE = Blink.DEFAULTS
+
+									function Counter.new()
+										return {
+											life = false,
+											born = 0,
+											hopAt = 0,
+											equipAt = 0,
+											mode = nil,
+											last = nil,
+											blink = Blink.new(),
+											drop = nil,
+											nextDrop = 0,
+											anchor = nil,
+										}
+									end
+
+									local function over(counter, forget)
+										if forget then
+											counter.anchor = nil
+										end
+										counter.life = false
+										counter.last = nil
+										counter.drop = nil
+										counter.nextDrop = 0
+										Blink.reset(counter.blink)
+									end
+
+									local function allowed(opponent, s)
+										return (not s.enemiesOnly or not opponent.ally)
+											and (not s.aliveOnly or opponent.health > 0)
+									end
+
+									local function first(list, priority, random)
+										if #list == 0 then
+											return nil
+										elseif priority == "random" then
+											return list[math.clamp(math.floor(random() * #list) + 1, 1, #list)]
+										end
+										local best = list[1]
+										for index = 2, #list do
+											local other = list[index]
+											local better
+											if priority == "a to z" then
+												better = other.name < best.name
+											elseif priority == "z to a" then
+												better = other.name > best.name
+											else
+												better = other.health < best.health
+											end
+											if better then
+												best = other
+											end
+										end
+										return best
+									end
+
+									local function choose(counter, opponents, s, now, random)
+										local bots, legits = {}, {}
+										for _, opponent in ipairs(opponents) do
+											if opponent.health > 0 and opponent.inside and allowed(opponent, s) then
+												if opponent.rager then
+													bots[#bots + 1] = opponent
+												else
+													legits[#legits + 1] = opponent
+												end
+											end
+										end
+										local priority = s.legits.priority
+										if s.bots.on and #bots > 0 then
+											return first(bots, priority, random), s.bots
+										end
+										local legit = s.legits
+										if legit.on and #legits > 0 and #legits <= legit.max and now - counter.born >= legit.delay then
+											return first(legits, priority, random), legit
+										end
+										return nil, nil
+									end
+
+									local function short(height)
+										local size = math.abs(height)
+										if size >= 1e6 then
+											return string.format("%sM", tostring(math.floor(height / 1e5) / 10))
+										elseif size >= 1e4 then
+											return string.format("%sK", tostring(math.floor(height / 1e2) / 10))
+										end
+										return tostring(math.floor(height))
+									end
+
+									----------------------------------------------------------------------
+									-- Rivals deps (no AntiBrain modules)
+									----------------------------------------------------------------------
+									local function getRoot()
+										local ch = LocalPlayer.Character
+										if not ch then
+											return nil
+										end
+										return ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart
+									end
+
+									local function groundY(x, z, fb)
+										local rp = RaycastParams.new()
+										rp.FilterType = Enum.RaycastFilterType.Exclude
+										if LocalPlayer.Character then
+											rp.FilterDescendantsInstances = { LocalPlayer.Character }
+										end
+										local hit = workspace:Raycast(Vector3.new(x, 800, z), Vector3.new(0, -4000, 0), rp)
+										return hit and hit.Position.Y or fb
+									end
+
+									local deps = {}
+
+									deps.now = os.clock
+									deps.random = function()
+										return math.random()
+									end
+									deps.heartbeat = RunService.Heartbeat
+
+									deps.fighter = function()
+										local ch = LocalPlayer.Character
+										if not ch then
+											return nil
+										end
+										-- minimal fighter shape so step() does not nil-index
+										return { Items = {}, EquippedItem = nil, Character = ch }
+									end
+
+									deps.root = getRoot
+
+									deps.position = function(root)
+										local p = root.Position
+										return { x = p.X, y = p.Y, z = p.Z }
+									end
+
+									deps.height = function(root)
+										return root.Position.Y
+									end
+
+									deps.opponents = function(root)
+										local out = {}
+										local origin = root.Position
+										for _, plr in ipairs(Players:GetPlayers()) do
+											if plr ~= LocalPlayer and plr.Character then
+												local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+												local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+												if hum and hrp then
+													local ally = (plr.Team ~= nil and LocalPlayer.Team ~= nil and plr.Team == LocalPlayer.Team)
+													out[#out + 1] = {
+														name = plr.Name,
+														health = hum.Health,
+														inside = true,
+														ally = ally,
+														rager = false,
+														distance = (hrp.Position - origin).Magnitude,
+														part = hrp,
+													}
+												end
+											end
+										end
+										return out
+									end
+
+									deps.equip = function() end
+									deps.swing = function() end
+									deps.replicate = function() end
+
+									deps.prepare = function(root)
+										local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
+										if hum then
+											pcall(function()
+												hum.PlatformStand = true
+												hum.WalkSpeed = 0
+											end)
+										end
+									end
+
+									deps.place = function(root, pose)
+										local angle = pose.flying and (-math.pi / 2) or (math.pi / 2)
+										root.CFrame = CFrame.new(pose.x, pose.y, pose.z) * CFrame.Angles(angle, 0, 0)
+										root.AssemblyLinearVelocity = Vector3.zero
+										root.AssemblyAngularVelocity = Vector3.zero
+									end
+
+									deps.lift = function(root, from)
+										local gy = groundY(from.x, from.z, from.y)
+										root.CFrame = CFrame.new(from.x, gy + LIFT * 0.05, from.z) -- scaled for client feel; was map-exit scale
+										root.AssemblyLinearVelocity = Vector3.zero
+									end
+
+									deps.hop = function(root)
+										local p = root.Position
+										local dy = HOP_MIN + math.random() * (HOP_MAX - HOP_MIN)
+										root.CFrame = CFrame.new(p.X, p.Y + dy, p.Z)
+										root.AssemblyLinearVelocity = Vector3.zero
+									end
+
+									deps.rise = function(root, speed)
+										local p = root.Position
+										local dt = 1 / 60
+										root.CFrame = CFrame.new(p.X, p.Y + (speed or 3000) * dt * 0.15, p.Z)
+										root.AssemblyLinearVelocity = Vector3.zero
+									end
+
+									deps.drop = function(root, target, lead)
+										local part = target.part
+										if not part then
+											return
+										end
+										local tp = part.Position
+										local gy = groundY(tp.X, tp.Z, tp.Y)
+										local depth = tonumber(lead) or 6
+										root.CFrame = CFrame.new(tp.X, gy - depth, tp.Z) * CFrame.Angles(math.pi / 2, 0, 0)
+										root.AssemblyLinearVelocity = Vector3.zero
+									end
+
+									deps.rescue = function(anchor)
+										local root = getRoot()
+										if not root or not anchor then
+											return
+										end
+										local gy = groundY(anchor.x, anchor.z, anchor.y)
+										root.CFrame = CFrame.new(anchor.x, gy + 3, anchor.z)
+										root.AssemblyLinearVelocity = Vector3.zero
+										local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
+										if hum then
+											pcall(function()
+												hum.PlatformStand = false
+											end)
+										end
+									end
+
+									deps.spots = function()
+										local root = getRoot()
+										if not root then
+											return {}
+										end
+										local p = root.Position
+										-- use anchor if counter has one via genv
+										local a = rawget(getgenv(), "__AB_CounterAnchor")
+										if type(a) == "table" and a.x then
+											p = Vector3.new(a.x, a.y, a.z)
+										end
+										local gy = groundY(p.X, p.Z, p.Y)
+										local pts = {
+											{ x = p.X, z = p.Z, floor = gy },
+											{ x = p.X + 30, z = p.Z, floor = gy },
+											{ x = p.X - 30, z = p.Z, floor = gy },
+											{ x = p.X, z = p.Z + 30, floor = gy },
+											{ x = p.X, z = p.Z - 30, floor = gy },
+											{ x = p.X + 20, z = p.Z + 20, floor = gy },
+											{ x = p.X - 20, z = p.Z - 20, floor = gy },
+										}
+										return pts
+									end
+
+									----------------------------------------------------------------------
+									-- step (same structure as extraction)
+									----------------------------------------------------------------------
+									function Counter.step(counter, d, s)
+										if not s.active then
+											if counter.life then
+												d.rescue(counter.anchor)
+											end
+											over(counter, true)
+											return "counter: off"
+										end
+
+										local fighter = d.fighter()
+										local root = fighter and d.root()
+										if not fighter or not root then
+											over(counter, true)
+											return "counter: no character..."
+										end
+
+										if counter.mode ~= s.mode then
+											if counter.life then
+												d.rescue(counter.anchor)
+											end
+											over(counter, false)
+											counter.mode = s.mode
+										end
+
+										local anchor = counter.anchor
+										if not anchor then
+											anchor = d.position(root)
+											counter.anchor = anchor
+											getgenv().__AB_CounterAnchor = anchor
+										end
+
+										local from = anchor
+										local opponents = d.opponents(root)
+										local now = d.now()
+										local delta = counter.last and (now - counter.last) or 0
+										counter.last = now
+
+										if not counter.life then
+											counter.born = now
+											d.prepare(root)
+										end
+
+										local name = NAMES[s.mode] or s.mode
+										local status
+										local target = nil
+										local fresh = false
+
+										if s.mode == "solix" or s.mode == "kicia" then
+											counter.life = true
+											local spots = (s.mode == "solix") and d.spots() or nil
+											local pose = Blink.pose(counter.blink, now, delta, from, spots, d.random, s.engine)
+											d.place(root, pose)
+											status = string.format("%s: at %s...", tostring(name), tostring(short(pose.y)))
+										else
+											-- UE
+											local drop = counter.drop
+											if drop and now >= drop.ends then
+												counter.drop, counter.nextDrop = nil, drop.ends + drop.gap
+												drop = nil
+												d.lift(root, from)
+											end
+
+											if drop then
+												for _, opponent in ipairs(opponents) do
+													if opponent.name == drop.name
+														and opponent.health > 0
+														and opponent.inside
+														and allowed(opponent, s)
+													then
+														target = opponent
+													end
+												end
+												if not target then
+													counter.drop, counter.nextDrop = nil, now
+													d.lift(root, from)
+												end
+											elseif counter.life and now >= counter.nextDrop then
+												local chosen, group = choose(counter, opponents, s, now, d.random)
+												if chosen and group then
+													target = chosen
+													fresh = true
+													counter.drop = {
+														name = chosen.name,
+														ends = now + group.stay,
+														gap = group.gap,
+														lead = group.lead,
+													}
+												end
+											end
+
+											local dropping = counter.drop
+											if target and dropping then
+												d.drop(root, target, dropping.lead)
+												if fresh then
+													d.replicate(root)
+												end
+												status = string.format("%s: dropping on %s...", tostring(name), tostring(target.name))
+											else
+												if not counter.life then
+													counter.life = true
+													counter.hopAt = now + HOP_EVERY
+													d.lift(root, from)
+												elseif d.height(root) > CEILING then
+													d.lift(root, from)
+												elseif now >= counter.hopAt then
+													counter.hopAt = now + HOP_EVERY
+													d.hop(root)
+												end
+												d.rise(root, s.voidSpeed)
+												status = string.format("%s: climbing...", tostring(name))
+											end
+										end
+
+										return status
+									end
+
+									----------------------------------------------------------------------
+									-- Boot
+									----------------------------------------------------------------------
+									if getgenv().__AB_Counter_Session then
+										pcall(function()
+											getgenv().__AB_Counter_Session:stop()
+										end)
+									end
+
+									local state = Counter.new()
+									local BIND = "AntiBrain_Counter_Standalone"
+									local lastStatus = "boot"
+
+									pcall(function()
+										RunService:UnbindFromRenderStep(BIND)
+									end)
+
+									RunService:BindToRenderStep(BIND, Enum.RenderPriority.Character.Value + 2, function()
+										local ok, st = pcall(Counter.step, state, deps, settings)
+										if ok and type(st) == "string" then
+											lastStatus = st
+										elseif not ok then
+											lastStatus = "err: " .. tostring(st)
+										end
+									end)
+
+									local session = {}
+									function session:stop()
+										settings.active = false
+										pcall(function()
+											RunService:UnbindFromRenderStep(BIND)
+										end)
+										if state.life then
+											pcall(deps.rescue, state.anchor)
+										end
+										over(state, true)
+									end
+									function session:setMode(m)
+										if m == "ue" or m == "kicia" or m == "solix" then
+											settings.mode = m
+										end
+									end
+									function session:setActive(v)
+										settings.active = v == true
+									end
+
+									getgenv().__AB_Counter_Session = session
+									getgenv().AB_Counter = {
+										settings = settings,
+										status = function()
+											return lastStatus
+										end,
+										enable = function(on)
+											settings.active = on == true
+										end,
+										mode = function(m)
+											session:setMode(m)
+										end,
+										stop = function()
+											session:stop()
+										end,
+									}
+
+									print("[AntiBrain Counter] core loaded")
+									print("  AB_Counter.mode('ue'|'kicia'|'solix')  AB_Counter.enable(true/false)  AB_Counter.stop()")
+									local function bindTab()
+										local tab = rawget(getgenv(), "NetworkCounterTab")
+										if type(tab) ~= "table" then return false end
+										local toggleFn = tab.toggle or tab.Toggle
+										local dropFn = tab.dropdown or tab.Dropdown or tab.drop
+										if type(toggleFn) ~= "function" then return false end
+										pcall(function()
+											toggleFn(tab, {
+												type = "toggle",
+												name = "enable counter",
+												flag = "AB_Counter_enabled",
+												default = false,
+												callback = function(v)
+													if getgenv().AB_Counter then getgenv().AB_Counter.enable(v == true) end
+												end,
+											})
+										end)
+										if type(dropFn) == "function" then
+											pcall(function()
+												dropFn(tab, {
+													type = "dropdown",
+													name = "mode",
+													flag = "AB_Counter_mode",
+													options = { "ue", "kicia", "solix" },
+													default = "kicia",
+													callback = function(v)
+														if type(v) == "string" and getgenv().AB_Counter then
+															getgenv().AB_Counter.mode(string.lower(v))
+														end
+													end,
+												})
+											end)
+										end
+										pcall(function()
+											toggleFn(tab, {
+												type = "toggle",
+												name = "enemies only",
+												flag = "AB_Counter_enemies",
+												default = true,
+												callback = function(v)
+													if getgenv().AB_Counter and getgenv().AB_Counter.settings then
+														getgenv().AB_Counter.settings.enemiesOnly = (v == true)
+													end
+												end,
+											})
+										end)
+										if getgenv().AB_Counter then getgenv().AB_Counter.enable(false) end
+										print("[network] counter bound to hub tab (no floating panel)")
+										return true
+									end
+									for _ = 1, 80 do
+										if bindTab() then break end
+										task.wait(0.15)
+									end
+								end)
+
 								R[6] = ui_tabbox
 								CLOSEK(R, 12)
 								fn_value_24 = ViewmodelLeft
